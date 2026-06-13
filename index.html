@@ -158,6 +158,20 @@
   .filein{position:absolute;inset:0;opacity:0;width:100%;height:100%}
   .geobtn{position:relative;overflow:hidden}
   .loadmini{font-size:11px;color:var(--ink-soft)}
+
+  /* custom confirm + toast (work inside sandboxed iframes) */
+  .cf{position:fixed;inset:0;z-index:70;display:none;align-items:center;justify-content:center;background:#14161d80;padding:28px}
+  .cf.show{display:flex}
+  .cf .box{background:var(--card);border-radius:20px;max-width:340px;width:100%;padding:22px 20px 16px;box-shadow:0 20px 50px -16px #14161d80}
+  .cf .box p{margin:0 0 18px;font-size:15px;line-height:1.5;color:var(--ink)}
+  .cf .box .acts{display:flex;gap:10px}
+  .cf .box button{flex:1;padding:13px;border-radius:12px;font-size:14.5px;font-weight:600}
+  .cf .box .no{background:var(--line-soft);color:var(--ink)}
+  .cf .box .ok{background:var(--loss);color:#fff}
+  #toast{position:fixed;left:50%;bottom:calc(96px + var(--safe-bot));transform:translateX(-50%) translateY(20px);z-index:80;
+    background:var(--deep);color:#fff;padding:12px 18px;border-radius:13px;font-size:13.5px;font-weight:500;opacity:0;pointer-events:none;
+    transition:opacity .25s,transform .25s;max-width:88%;text-align:center;box-shadow:0 10px 28px -10px #14161dcc}
+  #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 </style>
 </head>
 <body>
@@ -185,7 +199,7 @@
     <section class="view" id="v-calc"></section>
     <section class="view" id="v-tax"></section>
     <div class="disclaim">
-      Kortbog er et bogføringsværktøj, ikke skatterådgivning. Den skattemæssige behandling afhænger af, om dine kort reelt er købt i spekulationsøjemed.
+      Kortbog er et bogføringsværktøj, ikke skatterådgivning. For en mindreårig der samler som hobby er handlen ofte skattefri (ikke spekulation), og gevinst under personfradraget på 54.100 kr giver under alle omstændigheder 0 kr i skat.
       Skatteberegningen bruger de satser du selv har sat. Få det bekræftet hos SKAT eller en revisor før indberetning.
     </div>
   </main>
@@ -208,12 +222,15 @@
   <div class="body" id="sheetBody"></div>
 </div>
 
+<div class="cf" id="cf"><div class="box"><p id="cfMsg"></p><div class="acts"><button class="no" id="cfNo">Annullér</button><button class="ok" id="cfOk">OK</button></div></div></div>
+<div id="toast"></div>
+
 <script>
 /* ============ storage ============ */
 const KEY='kortbog:data';
 const IMG=id=>'kortbog:img:'+id;
 const AUTO='kortbog:auto';
-const DEFAULTS={marginal:37,fradrag:25,momsOn:false,moms:25,lastBackup:0};
+const DEFAULTS={kommuneNavn:'Odense',kommuneskat:25.30,bundskat:12.01,kirke:true,kirkeskat:0.68,personfradrag:54100,andenIndkomst:0,momsOn:false,moms:25,lastBackup:0};
 
 async function rawGet(k){
   try{
@@ -246,7 +263,7 @@ const Store={
   }
 };
 async function imgGet(id){return await rawGet(IMG(id));}
-async function imgSet(id,d){const ok=await rawSet(IMG(id),d);if(!ok)alert('Billedet kunne ikke gemmes — lageret er måske fyldt. Lav en backup og slet nogle billeder.');return ok;}
+async function imgSet(id,d){const ok=await rawSet(IMG(id),d);if(!ok)toast('Billedet kunne ikke gemmes — lageret er måske fyldt.');return ok;}
 async function imgDel(id){await rawDel(id?IMG(id):'');}
 
 /* ============ state & helpers ============ */
@@ -263,12 +280,40 @@ const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const emptyHTML=(t,s)=>`<div class="empty"><div class="ic">◇</div><b>${t}</b><br>${s}</div>`;
 
-function afterTax(costBasis,netProceeds){
-  const s=state.settings;let momsPaid=0,p=netProceeds;
+/* in-app dialogs (native confirm/alert are blocked in sandboxed previews) */
+function uiConfirm(msg,okLabel){
+  return new Promise(res=>{
+    const w=document.getElementById('cf'),ok=document.getElementById('cfOk'),no=document.getElementById('cfNo');
+    document.getElementById('cfMsg').textContent=msg;ok.textContent=okLabel||'Slet';w.classList.add('show');
+    const done=v=>{w.classList.remove('show');ok.onclick=null;no.onclick=null;res(v);};
+    ok.onclick=()=>done(true);no.onclick=()=>done(false);
+  });
+}
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),2800);}
+
+function combinedRates(){
+  const s=state.settings;const kirke=s.kirke?num(s.kirkeskat):0;
+  return{marginal:num(s.bundskat)+num(s.kommuneskat)+kirke,fradrag:num(s.kommuneskat)+kirke};
+}
+/* allowanceLeft = remaining personfradrag this year (kr). Pass null to ignore (full marginal). */
+function afterTax(costBasis,netProceeds,allowanceLeft){
+  const s=state.settings,r=combinedRates();let momsPaid=0,p=netProceeds;
   if(s.momsOn&&s.moms>0){momsPaid=netProceeds*s.moms/(100+s.moms);p=netProceeds-momsPaid;}
   const g=p-costBasis;
-  if(g>=0){const tax=g*s.marginal/100;return{gain:g,momsPaid,tax,saving:0,pocket:g-tax,type:'gevinst'};}
-  const loss=-g,saving=loss*s.fradrag/100;return{gain:g,momsPaid,tax:0,saving,pocket:g+saving,type:'tab'};
+  if(g>=0){
+    const al=(allowanceLeft==null)?0:Math.max(0,allowanceLeft);
+    const taxable=Math.max(0,g-al);const tax=taxable*r.marginal/100;
+    return{gain:g,momsPaid,al,taxable,tax,saving:0,pocket:g-tax,type:'gevinst',rate:r.marginal};
+  }
+  const loss=-g,saving=loss*r.fradrag/100;
+  return{gain:g,momsPaid,tax:0,saving,pocket:g+saving,type:'tab',rate:r.fradrag};
+}
+/* remaining personfradrag for a year, after other income + already-realized gains */
+function allowanceLeftForYear(y,excludeId){
+  const s=state.settings;
+  let realized=0;
+  state.items.forEach(i=>{if(i.sold&&yearOf(i.sellDate)===y&&i.id!==excludeId){const g=gain(i);if(g>0)realized+=g;}});
+  return Math.max(0,num(s.personfradrag)-num(s.andenIndkomst)-realized);
 }
 
 /* ============ image processing ============ */
@@ -404,12 +449,12 @@ function renderCalc(){
     </div>
     <div class="field"><label>Salgsomkostninger — gebyr/fragt (kr.)</label><input type="number" inputmode="decimal" id="c-fee" value="${state.sim.fee}" placeholder="0" oninput="state.sim.fee=this.value;drawSim('c-out')"></div>
     <div id="c-out"></div>
-    <div class="note" style="margin-top:14px">Satser i brug: gevinst <b>${s.marginal}%</b>, tab fradragsværdi <b>${s.fradrag}%</b>${s.momsOn?`, moms <b>${s.moms}%</b>`:', moms <b>fra</b>'}. Ret dem på tandhjulet.</div>`;
+    <div class="note" style="margin-top:14px">Satser (${esc(s.kommuneNavn)}): gevinst <b>${combinedRates().marginal.toFixed(2)}%</b>, tab fradragsværdi <b>${combinedRates().fradrag.toFixed(2)}%</b>${s.momsOn?`, moms <b>${s.moms}%</b>`:''}. Personfradrag tilbage i ${state.year}: <b>${kr(allowanceLeftForYear(state.year))}</b> — så længe gevinsten holder sig under det, er der ingen skat. Ret det hele på tandhjulet.</div>`;
   drawSim('c-out');
 }
 function simPick(id){const i=state.items.find(x=>x.id===id);if(i){state.sim.cost=String(cost(i));const ce=document.getElementById('c-cost');if(ce)ce.value=state.sim.cost;}drawSim('c-out');}
-function simHTML(costBasis,salePrice,saleFee){
-  const r=afterTax(costBasis,salePrice-saleFee);
+function simHTML(costBasis,salePrice,saleFee,allowanceLeft){
+  const r=afterTax(costBasis,salePrice-saleFee,allowanceLeft);
   const beforeColor=r.gain>=0?'var(--profit)':'var(--loss)';
   const breakeven=costBasis+saleFee+(state.settings.momsOn?costBasis*state.settings.moms/100:0);
   let rows=`<div class="simrow"><span class="k">Salgspris</span><span class="v">${kr2(salePrice)}</span></div>
@@ -417,28 +462,35 @@ function simHTML(costBasis,salePrice,saleFee){
     ${r.momsPaid?`<div class="simrow"><span class="k">− Moms til SKAT</span><span class="v">−${kr2(r.momsPaid)}</span></div>`:''}
     <div class="simrow"><span class="k">− Din kostpris</span><span class="v">−${kr2(costBasis)}</span></div>
     <div class="simrow"><span class="k">Resultat før skat</span><span class="v" style="color:${beforeColor}">${r.gain>=0?'+':''}${kr2(r.gain)}</span></div>`;
-  if(r.type==='gevinst')rows+=`<div class="simrow"><span class="k">− Skat (${state.settings.marginal}%)</span><span class="v" style="color:var(--loss)">−${kr2(r.tax)}</span></div><div class="simrow hl"><span class="k">I hånden efter skat</span><span class="v">${kr2(r.pocket)}</span></div>`;
-  else rows+=`<div class="simrow"><span class="k">+ Sparet skat (${state.settings.fradrag}%)</span><span class="v" style="color:var(--profit)">+${kr2(r.saving)}</span></div><div class="simrow hl"><span class="k">Reelt tab efter fradrag</span><span class="v">${kr2(r.pocket)}</span></div>`;
+  if(r.type==='gevinst'){
+    rows+=`${r.al>0?`<div class="simrow"><span class="k">− Personfradrag tilbage</span><span class="v">−${kr2(Math.min(r.al,r.gain))}</span></div>`:''}
+    <div class="simrow"><span class="k">Skattepligtig del</span><span class="v">${kr2(r.taxable)}</span></div>
+    <div class="simrow"><span class="k">− Skat (${r.rate.toFixed(2)}%)</span><span class="v" style="color:var(--loss)">−${kr2(r.tax)}</span></div>
+    <div class="simrow hl"><span class="k">I hånden efter skat</span><span class="v">${kr2(r.pocket)}</span></div>`;
+  } else rows+=`<div class="simrow"><span class="k">+ Sparet skat (${r.rate.toFixed(2)}%)</span><span class="v" style="color:var(--profit)">+${kr2(r.saving)}</span></div><div class="simrow hl"><span class="k">Reelt tab efter fradrag</span><span class="v">${kr2(r.pocket)}</span></div>`;
   return `<div class="simwrap">${rows}</div><div class="calc" style="margin-top:11px"><span>Break-even salgspris (før skat)</span><span class="v">${kr(breakeven)}</span></div>`;
 }
-function drawSim(target){const c=num(state.sim.cost),p=num(state.sim.price),f=num(state.sim.fee);const el=document.getElementById(target);if(!el)return;el.innerHTML=(!p&&!c)?'':simHTML(c,p,f);}
+function drawSim(target){const c=num(state.sim.cost),p=num(state.sim.price),f=num(state.sim.fee);const el=document.getElementById(target);if(!el)return;el.innerHTML=(!p&&!c)?'':simHTML(c,p,f,allowanceLeftForYear(state.year));}
 
 /* ============ SKAT + backup ============ */
 function renderTax(){
-  const y=state.year,t=taxYear(y),s=state.settings;
-  const taxOnGains=t.gains*s.marginal/100,savingOnLoss=t.losses*s.fradrag/100;
+  const y=state.year,t=taxYear(y),s=state.settings,r=combinedRates();
+  const allowance=Math.max(0,num(s.personfradrag)-num(s.andenIndkomst));
+  const taxableGains=Math.max(0,t.gains-allowance);
+  const taxOnGains=taxableGains*r.marginal/100,savingOnLoss=t.losses*r.fradrag/100;
   const netAfter=(t.gains-taxOnGains)-(t.losses-savingOnLoss);
   const lb=s.lastBackup?new Date(s.lastBackup).toLocaleString('da-DK',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}):'aldrig';
   document.getElementById('v-tax').innerHTML=`
-    <div class="sechead"><h2>SKAT-rapport ${y}</h2><span class="c">spekulation</span></div>
+    <div class="sechead"><h2>SKAT-rapport ${y}</h2><span class="c">${esc(s.kommuneNavn)}</span></div>
     <div class="repcard">
-      <div class="repline profit"><div class="l">Skattepligtig gevinst<small>Personlig indkomst (uden AM-bidrag)</small></div><div class="r">${kr(t.gains)}</div></div>
-      <div class="repline loss"><div class="l">Fradragsberettiget tab<small>Ligningsmæssigt fradrag</small></div><div class="r">${kr(t.losses)}</div></div>
-      <div class="repline"><div class="l">Skat af gevinst<small>ved ${s.marginal}% marginalskat</small></div><div class="r">${kr(taxOnGains)}</div></div>
-      <div class="repline"><div class="l">Skatteværdi af tab<small>ved ${s.fradrag}% fradragsværdi</small></div><div class="r">${kr(savingOnLoss)}</div></div>
+      <div class="repline profit"><div class="l">Gevinst i alt<small>Personlig indkomst (uden AM-bidrag)</small></div><div class="r">${kr(t.gains)}</div></div>
+      <div class="repline"><div class="l">− Personfradrag tilbage<small>54.100 kr/år minus anden indkomst</small></div><div class="r">${kr(Math.min(allowance,t.gains))}</div></div>
+      <div class="repline profit"><div class="l">Skattepligtig gevinst</div><div class="r">${kr(taxableGains)}</div></div>
+      <div class="repline"><div class="l">Skat af gevinst<small>${r.marginal.toFixed(2)}% (bund+kommune${s.kirke?'+kirke':''})</small></div><div class="r">${kr(taxOnGains)}</div></div>
+      <div class="repline loss"><div class="l">Fradragsberettiget tab<small>Ligningsmæssigt fradrag, værdi ${r.fradrag.toFixed(2)}%</small></div><div class="r">${kr(t.losses)}</div></div>
       <div class="repline big"><div class="l">Netto efter skat (estimat)</div><div class="r" style="color:${netAfter>=0?'var(--profit)':'var(--loss)'}">${kr(netAfter)}</div></div>
     </div>
-    <div class="note"><b>Sådan indberettes det:</b> gevinst (${kr(t.gains)}) medregnes som personlig indkomst uden AM-bidrag, tab (${kr(t.losses)}) er et ligningsmæssigt fradrag. De modregnes <b>ikke</b> i hinanden. Tallene er estimater ud fra dine egne satser.</div>
+    <div class="note"><b>Er det overhovedet skattepligtigt?</b> For en mindreårig der samler og bytter som hobby er handlen som regel <b>ikke</b> spekulation — og så er gevinsten skattefri. Selv hvis den var spekulation, er der kun skat af gevinst <b>over</b> personfradraget (${kr(allowance)} i ${y}). Derfor viser rapporten ofte 0 kr — det er typisk korrekt. Få det bekræftet hos SKAT.</div>
     <button class="btn gold" onclick="exportCSV()">Eksportér ${y} til Excel/CSV</button>
     <button class="btn ghost" onclick="exportCSV(true)">Eksportér alle år (CSV)</button>
 
@@ -498,7 +550,7 @@ function drawForm(){
     `:`
       <div class="field" style="margin-top:6px"><label>Hvad tjener jeg, hvis jeg sælger det nu?</label>
         <input type="number" inputmode="decimal" value="${e._sim||''}" placeholder="Indtast en salgspris (kr.)" oninput="upd('_sim',this.value);drawItemSim()">
-        <div class="help">Bruger kostprisen ${kr(cost(e))} og dine skattesatser (${state.settings.marginal}% / ${state.settings.fradrag}%).</div>
+        <div class="help">Bruger kostprisen ${kr(cost(e))} og ${esc(state.settings.kommuneNavn)}-satserne. Personfradrag tilbage i ${state.year}: ${kr(allowanceLeftForYear(state.year,e.id))}.</div>
       </div><div id="itemSim"></div>`}
     ${locBlock}
     <div class="field" style="margin-top:15px"><label>Noter</label><textarea placeholder="Stand, grading, samling…" oninput="upd('notes',this.value)">${esc(e.notes)}</textarea></div>
@@ -509,7 +561,7 @@ function drawForm(){
 }
 function upd(k,v){state.editing[k]=v;}
 function liveCalc(){const e=state.editing;if(!e.sold)return;const g=proceeds(e)-cost(e);const el=document.getElementById('liveG');if(el){el.textContent=(g>=0?'+':'')+kr2(g);el.style.color=g>=0?'var(--profit)':'var(--loss)';}}
-function drawItemSim(){const e=state.editing,el=document.getElementById('itemSim');if(!el)return;const p=num(e._sim);el.innerHTML=p?simHTML(cost(e),p,0):'';}
+function drawItemSim(){const e=state.editing,el=document.getElementById('itemSim');if(!el)return;const p=num(e._sim);el.innerHTML=p?simHTML(cost(e),p,0,allowanceLeftForYear(state.year,e.id)):'';}
 
 async function loadPreview(){
   const e=state.editing,box=document.getElementById('photoBox');if(!box||!e.hasPhoto)return;
@@ -529,7 +581,7 @@ function getGeo(){
   if(line)line.textContent='Henter placering…';
   navigator.geolocation.getCurrentPosition(
     p=>{state.editing.geo={lat:p.coords.latitude,lng:p.coords.longitude};if(line)line.innerHTML=`📍 ${p.coords.latitude.toFixed(5)}, ${p.coords.longitude.toFixed(5)} · <a href="https://maps.apple.com/?ll=${p.coords.latitude},${p.coords.longitude}" target="_blank">vis på kort</a>`;},
-    err=>{if(line)line.textContent='Kunne ikke hente placering (afvist eller utilgængelig).';},
+    err=>{if(line)line.innerHTML='GPS er slået fra i forhåndsvisningen. Det virker, når appen er åbnet over https / lagt på hjemmeskærmen og du har givet placeringsadgang. Du kan altid skrive lokationen i feltet ovenfor.';},
     {enableHighAccuracy:true,timeout:10000});
 }
 async function saveItem(){
@@ -543,20 +595,31 @@ async function saveItem(){
   await Store.save();closeSheet();render();
 }
 async function removeItem(){
-  if(!confirm('Slet denne handel permanent?'))return;
+  if(!(await uiConfirm('Slet denne handel permanent?','Slet')))return;
   await imgDel(state.editing.id);
   state.items=state.items.filter(x=>x.id!==state.editing.id);
-  await Store.save();closeSheet();render();
+  await Store.save();closeSheet();render();toast('Handel slettet');
 }
 
 /* ============ settings ============ */
 function openSettings(){
-  const s=state.settings;
+  const s=state.settings,r=combinedRates();
   document.getElementById('sheetTitle').textContent='Skatteindstillinger';
   document.getElementById('sheetBody').innerHTML=`
-    <div class="field"><label>Marginalskat på gevinst (%)</label><input type="number" inputmode="decimal" value="${s.marginal}" oninput="state.settings.marginal=num(this.value)"><div class="help">Gevinst beskattes som personlig indkomst (uden AM-bidrag). 2026 ca.: bundskat ~37%, mellemskat ~44%, topskat ~52%.</div></div>
-    <div class="field"><label>Fradragsværdi på tab (%)</label><input type="number" inputmode="decimal" value="${s.fradrag}" oninput="state.settings.fradrag=num(this.value)"><div class="help">Tab er et ligningsmæssigt fradrag (kun kommune-/kirkeskat) — derfor ca. 25%.</div></div>
-    <div class="field"><label>Moms</label><div class="seg"><button class="${!s.momsOn?'on':''}" onclick="state.settings.momsOn=false;openSettings()">Fra (privat)</button><button class="${s.momsOn?'on':''}" onclick="state.settings.momsOn=true;openSettings()">Til (CVR)</button></div><div class="help">Som privat spekulant afregner du ikke moms. Slå kun til ved CVR.</div></div>
+    <div class="note" style="margin-bottom:15px">Forudfyldt med 2026-satser for <b>Odense</b>. De fleste felter behøver du ikke røre.</div>
+    <div class="field"><label>Kommune</label><input value="${esc(s.kommuneNavn)}" oninput="state.settings.kommuneNavn=this.value"></div>
+    <div class="pair">
+      <div class="field"><label>Kommuneskat (%)</label><input type="number" inputmode="decimal" value="${s.kommuneskat}" oninput="state.settings.kommuneskat=num(this.value)"></div>
+      <div class="field"><label>Bundskat (%)</label><input type="number" inputmode="decimal" value="${s.bundskat}" oninput="state.settings.bundskat=num(this.value)"></div>
+    </div>
+    <div class="field"><label>Medlem af folkekirken?</label>
+      <div class="seg"><button class="${!s.kirke?'on':''}" onclick="state.settings.kirke=false;openSettings()">Nej</button><button class="${s.kirke?'on':''}" onclick="state.settings.kirke=true;openSettings()">Ja</button></div>
+      ${s.kirke?`<input style="margin-top:9px" type="number" inputmode="decimal" value="${s.kirkeskat}" oninput="state.settings.kirkeskat=num(this.value)"><div class="help">Kirkeskat i Odense er 0,68 %. Kun hvis han er medlem.</div>`:'<div class="help">Ingen kirkeskat.</div>'}
+    </div>
+    <div class="field"><label>Personfradrag (kr./år)</label><input type="number" inputmode="decimal" value="${s.personfradrag}" oninput="state.settings.personfradrag=num(this.value)"><div class="help">54.100 kr i 2026 — også for unge under 18. Gevinst under dette giver 0 kr i skat.</div></div>
+    <div class="field"><label>Anden personlig indkomst i året (kr.)</label><input type="number" inputmode="decimal" value="${s.andenIndkomst}" oninput="state.settings.andenIndkomst=num(this.value)"><div class="help">Fx fritidsjob. Bruges til at se hvor meget af personfradraget der er tilbage. 0 hvis ingen.</div></div>
+    <div class="calc"><span>Resulterende sats — gevinst / tab</span><span class="v">${r.marginal.toFixed(2)}% / ${r.fradrag.toFixed(2)}%</span></div>
+    <div class="field" style="margin-top:15px"><label>Moms</label><div class="seg"><button class="${!s.momsOn?'on':''}" onclick="state.settings.momsOn=false;openSettings()">Fra (privat)</button><button class="${s.momsOn?'on':''}" onclick="state.settings.momsOn=true;openSettings()">Til (CVR)</button></div><div class="help">En privat (også et barn) afregner ikke moms. Slå kun til ved CVR.</div></div>
     ${s.momsOn?`<div class="field"><label>Momssats (%)</label><input type="number" inputmode="decimal" value="${s.moms}" oninput="state.settings.moms=num(this.value)"></div>`:''}
     <button class="btn" onclick="saveSettings()">Gem satser</button>`;
   showSheet();
@@ -572,38 +635,46 @@ async function downloadBackup(){
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);
   a.download=`kortbog_backup_${new Date().toISOString().slice(0,10)}.json`;
   document.body.appendChild(a);a.click();a.remove();
-  state.settings.lastBackup=Date.now();await Store.save(false);render();
+  state.settings.lastBackup=Date.now();await Store.save(false);render();toast('Backup-fil hentet');
 }
 async function importBackup(input){
   const f=input.files&&input.files[0];if(!f)return;
-  let d;try{d=JSON.parse(await f.text());}catch(e){alert('Filen kunne ikke læses som backup.');return;}
-  if(!d||!Array.isArray(d.items)){alert('Det ligner ikke en gyldig Kortbog-backup.');return;}
-  if(!confirm('Dette erstatter ALLE nuværende data med backuppen. Fortsæt?'))return;
+  let d;try{d=JSON.parse(await f.text());}catch(e){toast('Filen kunne ikke læses som backup.');return;}
+  if(!d||!Array.isArray(d.items)){toast('Det ligner ikke en gyldig Kortbog-backup.');return;}
+  if(!(await uiConfirm('Dette erstatter ALLE nuværende data med backuppen. Fortsæt?','Gendan')))return;
   state.items=d.items;state.settings={...DEFAULTS,...(d.settings||{})};
   if(d.images){for(const id in d.images){await imgSet(id,d.images[id]);}}
-  await Store.save();render();alert('Backup gendannet.');
+  await Store.save();render();toast('Backup gendannet.');
 }
 async function restoreAuto(){
   const raw=await rawGet(AUTO);
-  if(!raw){alert('Ingen auto-snapshot fundet endnu.');return;}
-  let snap;try{snap=JSON.parse(raw);}catch(e){alert('Auto-snapshot kunne ikke læses.');return;}
+  if(!raw){toast('Ingen auto-snapshot fundet endnu.');return;}
+  let snap;try{snap=JSON.parse(raw);}catch(e){toast('Auto-snapshot kunne ikke læses.');return;}
   const when=new Date(snap.ts).toLocaleString('da-DK');
-  if(!confirm('Gendan auto-snapshot fra '+when+'? Det erstatter handler og satser (billeder bevares).'))return;
+  if(!(await uiConfirm('Gendan auto-snapshot fra '+when+'? Det erstatter handler og satser (billeder bevares).','Gendan')))return;
   try{const d=JSON.parse(snap.payload);state.items=d.items||[];state.settings={...DEFAULTS,...(d.settings||{})};
-    await Store.save(false);render();alert('Snapshot gendannet.');}catch(e){alert('Kunne ikke gendanne.');}
+    await Store.save(false);render();toast('Snapshot gendannet.');}catch(e){toast('Kunne ikke gendanne.');}
 }
 
 /* ============ CSV ============ */
 function exportCSV(all){
-  const s=state.settings;
+  const s=state.settings,r=combinedRates();
   const rows=state.items.filter(i=>all?true:(yearOf(i.buyDate)===state.year||(i.sold&&yearOf(i.sellDate)===state.year))).sort((a,b)=>(a.buyDate||'').localeCompare(b.buyDate||''));
   const dec=v=>String((Math.round((v||0)*100)/100).toFixed(2)).replace('.',',');
-  const head=['Kort','Status','Købsdato','Købspris','Købsgebyr','Kostpris i alt','Salgsdato','Salgspris','Salgsgebyr','Nettoprovenu','Fortjeneste/tab før skat','Skat/skatteværdi','Resultat efter skat','Skattekategori','Lokation','Platform','Noter'];
+  const head=['Kort','Status','Købsdato','Købspris','Købsgebyr','Kostpris i alt','Salgsdato','Salgspris','Salgsgebyr','Nettoprovenu','Fortjeneste/tab før skat','Skattekategori','Lokation','Platform','Noter'];
   const lines=[head.join(';')];
-  rows.forEach(i=>{let g='',taxv='',aftert='',catg='På lager';
-    if(i.sold){g=gain(i);const r=afterTax(cost(i),proceeds(i));taxv=r.type==='gevinst'?r.tax:r.saving;aftert=r.pocket;catg=g>=0?'Personlig indkomst (gevinst)':'Ligningsmæssigt fradrag (tab)';}
-    lines.push([q(i.name),i.sold?'Solgt':'På lager',i.buyDate||'',dec(num(i.buyPrice)),dec(num(i.buyFee)),dec(cost(i)),i.sold?i.sellDate||'':'',i.sold?dec(num(i.sellPrice)):'',i.sold?dec(num(i.sellFee)):'',i.sold?dec(proceeds(i)):'',i.sold?dec(g):'',i.sold?dec(taxv):'',i.sold?dec(aftert):'',catg,q(i.location||(i.geo?i.geo.lat.toFixed(5)+', '+i.geo.lng.toFixed(5):'')),q(i.platform),q(i.notes)].join(';'));});
-  if(!all){const t=taxYear(state.year);lines.push('');lines.push(`Skattepligtig gevinst (personlig indkomst);${dec(t.gains)}`);lines.push(`Fradragsberettiget tab (ligningsmæssigt fradrag);${dec(t.losses)}`);lines.push(`Marginalskat brugt;${dec(s.marginal)}%`);lines.push(`Fradragsværdi brugt;${dec(s.fradrag)}%`);}
+  rows.forEach(i=>{let g='',catg='På lager';
+    if(i.sold){g=gain(i);catg=g>=0?'Personlig indkomst (gevinst)':'Ligningsmæssigt fradrag (tab)';}
+    lines.push([q(i.name),i.sold?'Solgt':'På lager',i.buyDate||'',dec(num(i.buyPrice)),dec(num(i.buyFee)),dec(cost(i)),i.sold?i.sellDate||'':'',i.sold?dec(num(i.sellPrice)):'',i.sold?dec(num(i.sellFee)):'',i.sold?dec(proceeds(i)):'',i.sold?dec(g):'',catg,q(i.location||(i.geo?i.geo.lat.toFixed(5)+', '+i.geo.lng.toFixed(5):'')),q(i.platform),q(i.notes)].join(';'));});
+  if(!all){const t=taxYear(state.year);const allowance=Math.max(0,num(s.personfradrag)-num(s.andenIndkomst));const taxable=Math.max(0,t.gains-allowance);
+    lines.push('');
+    lines.push(`Gevinst i alt;${dec(t.gains)}`);
+    lines.push(`Personfradrag tilbage;${dec(Math.min(allowance,t.gains))}`);
+    lines.push(`Skattepligtig gevinst;${dec(taxable)}`);
+    lines.push(`Skat af gevinst (${dec(r.marginal)}%);${dec(taxable*r.marginal/100)}`);
+    lines.push(`Fradragsberettiget tab;${dec(t.losses)}`);
+    lines.push(`Skatteværdi af tab (${dec(r.fradrag)}%);${dec(t.losses*r.fradrag/100)}`);
+    lines.push(`Kommune;${q(s.kommuneNavn)}`);}
   const blob=new Blob(['\uFEFF'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=all?'kortbog_alle.csv':`kortbog_${state.year}.csv`;document.body.appendChild(a);a.click();a.remove();
 }
